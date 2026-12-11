@@ -1,0 +1,271 @@
+#!/bin/bash
+
+# Verify that cmd.exe is accessible
+CMD_PATH=$(command -v cmd.exe)
+if [ -z "$CMD_PATH" ]; then
+    echo "$0: Error: cmd.exe not found. This command requires WSL with Windows Interop enabled." 1>&2
+    exit 127
+fi
+
+# Get a directory guaranteed to exist on the Windows side to avoid UNC path warnings
+WIN_SYS_DIR=${CMD_PATH%/*}
+
+# Print debug messages when -d is enabled
+function DEBUG
+{
+    if [ "$DO_DEBUG" -ne 0 ]; then
+        local func=$1
+        shift
+        echo "$0:$func:$*" 1>&2
+    fi
+}
+
+# Convert a WSL path to a Windows path:
+# 1. If the path resides on a CIFS mount mapped to a Windows drive letter, use that drive letter directly.
+# 2. Otherwise, fall back to wslpath (e.g., C:\... or \\wsl.localhost\...).
+# Note: Unmapped SMB shares will route through WSL's 9P file sharing (double hop).
+function replaceNetworkDrive
+{
+    local target="$1"
+    local absolute
+    absolute=$(readlink -f "$target")
+    DEBUG "replaceNetworkDrive" "absolute=$absolute"
+
+    # Retrieve active Windows network drives (drive letter and UNC path).
+    # Process substitution <() is used to avoid running the loop in a subshell.
+    while read -r line; do
+        local letter="${line%:*}"
+        # Extract the matching CIFS mount point from the mount table
+        local mount_point
+        mount_point=$(mount | \
+            grep -i "^${line#*:} on " | \
+            sed -e "s|^${line#*:} on ||i" -e "s| type cifs.*$||")
+
+        if [ -n "$mount_point" ] && echo "$absolute/" | grep -qi "^$mount_point/"; then
+            # Replace the Linux mount point with the Windows drive letter.
+            # (Nested mounts under an existing mount point are not handled.)
+            DEBUG "replaceNetworkDrive" "drive=$letter:, mount_point=$mount_point"
+            echo "$absolute" | sed -e "s|^${mount_point}|$letter:|i" | tr / \\\\
+            return
+        fi
+    done < <(net.exe use 2>/dev/null | \
+        tr -d '\r' | \
+        awk '/^OK +[A-Z]: +\\\\/ {
+            drive=$2
+            sub(/^OK +[A-Z]: +/, "")
+            sub(/ +Microsoft Windows Network.*$/, "")
+            gsub(/\\/, "/")
+            print drive $0
+        }')
+
+    # Fall back to wslpath if no matching mapped drive was found
+    wslpath -w "$absolute"
+}
+
+# Resolve target type and launch it in the Windows GUI session
+function openTarget
+{
+    local target="$1"
+    DEBUG "openTarget" "target=$target, APP=$APP, FILE_TYPE=$FILE_TYPE"
+
+    local file_type="$FILE_TYPE"
+    if [ "$file_type" = "auto" ]; then
+        if [[ "$target" =~ ^((https?|file)://|mailto:) ]]; then
+            file_type="url"
+        elif [ -e "$target" ]; then
+            file_type="linux"
+        fi
+        DEBUG "openTarget" "detected file_type=$file_type"
+    fi
+
+    local win_target=""
+    case "$file_type" in
+        "url")
+            DEBUG "openTarget" "opening as URL: $target"
+            # Escape '&' as '^&' to prevent cmd.exe from interpreting it as a command separator
+            win_target="${target//&/^&}"
+            ;;
+        "linux")
+            DEBUG "openTarget" "opening as Linux path: $target"
+            win_target="$(replaceNetworkDrive "$target")"
+            ;;
+        "win")
+            DEBUG "openTarget" "opening as Windows path: $target"
+            # Normalize forward slashes to backslashes
+            win_target="${target//\//\\}"
+            ;;
+        *)
+            echo "$0: Error: File not found or unsupported URI: $target" 1>&2
+            exit 203
+            ;;
+    esac
+
+    (
+        cd "$WIN_SYS_DIR" || exit 204
+        if [ -n "$APP" ]; then
+            DEBUG "openTarget" "launching: target=$1 -> win_target=$win_target with $APP"
+            # shellcheck disable=SC2086
+            cmd.exe /c start "" "$APP" "$win_target"
+        else
+            DEBUG "openTarget" "launching: target=$1 -> win_target=$win_target"
+            cmd.exe /c start "" "$win_target"
+        fi
+    )
+    local results=$?
+    if [ $results -ne 0 ]; then
+        echo "$0: Error: Failed to open: $1" 1>&2
+        exit $results
+    fi
+    return 0
+}
+
+# Verify that an active Windows GUI session exists
+function checkSession
+{
+    # Skip check only if running directly in a local interactive terminal outside tmux/screen
+    if [ -t 0 ] && [ -t 1 ] && [ -z "$SSH_CONNECTION" ] && [ -z "$TMUX" ] && [ -z "$STY" ] && [ -n "$WSL_INTEROP" ]; then
+        DEBUG "checkSession" "Called from a local GUI session."
+        return 0
+    fi
+
+    # Always verify active GUI session for SSH, tmux, screen, cron, or systemd contexts
+    if ! (cd "$WIN_SYS_DIR" && cmd.exe /c "query session %USERNAME%") 2>/dev/null | grep -qw "Active"; then
+        echo "$0: Error: No active Windows GUI session found." 1>&2
+        exit 209
+    fi
+    return 0
+}
+
+# Query a Windows registry string value in UTF-8 (chcp 65001)
+# Usage: queryRegistry <key_path> [value_name]
+function queryRegistry
+{
+    local key="$1"
+    local value_name="$2"
+    local opt="/ve"
+    if [ -n "$value_name" ]; then
+        opt="/v $value_name"
+    fi
+    local value="$(cd "$WIN_SYS_DIR" && cmd.exe /c "chcp 65001 >nul && reg.exe query $key $opt" 2>/dev/null \
+        | sed -n 's/.*REG_\(EXPAND_\)\?SZ[[:space:]]*//p' \
+        | tr -d '\r' \
+	| tr -d '"'
+	)"
+    DEBUG queryRegistry "value=$value"
+    echo "$value"
+}
+
+# Retrieve the default Windows application command associated with a given extension (e.g., txt)
+function getDefaultApp
+{
+    local ext=$1
+    # 1. Query ProgId for .$ext (check UserChoice first, then fall back to HKCR\.$ext)
+    local prog_id
+    prog_id="$(queryRegistry "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.${ext}\\UserChoice" "ProgId")"
+    if [ -z "$prog_id" ]; then
+        prog_id=$(queryRegistry "HKCR\\.${ext}")
+	if [ -z "$prog_id" ]; then
+	    echo "Could not get prog_id for $ext" 1>&2
+	    exit 205
+	fi
+    fi
+
+    # 2. Retrieve the open command and strip trailing "%1" / %1 arguments
+    local app
+    app="$(queryRegistry "HKCR\\${prog_id}\\shell\\open\\command" | sed -E 's/[[:space:]]+"?%[1L]"?.*$//')"
+    if [ -z "$app" ] ; then
+	echo "Could not get application for $ext" 1>&2
+	exit 205
+    elif [ -e "$(wslpath -u "$app")" ] ; then
+	echo "Application for $ext is not exists: $app" 1>&2
+	exit 205
+    fi
+    DEBUG "getDefaultApp" "ext=$ext, prog_id=$prog_id, app=$app"
+    echo "$app"
+}
+
+# Track whether at least one target was processed
+EXISTS=0
+# Non-zero enables debug output
+DO_DEBUG=0
+# Custom application command to launch with
+APP=""
+
+# Target path interpretation mode:
+#   auto  - Detect automatically (URL -> Linux path)
+#   url   - Treat arguments as URLs/URIs
+#   win   - Treat arguments as native Windows paths
+#   linux - Treat arguments as WSL/Linux paths
+FILE_TYPE=auto
+
+# Parse command-line options
+while (( $# > 0 )); do
+    case "$1" in
+        -d)
+            DO_DEBUG=1
+            DEBUG "main" "Debug mode enabled"
+            ;;
+        -e)
+            APP="notepad.exe"
+            DEBUG "main" "APP=$APP"
+            ;;
+        -t)
+            APP=$(getDefaultApp txt)
+            DEBUG "main" "APP=$APP"
+            ;;
+        -u)
+            FILE_TYPE=url
+            DEBUG "main" "FILE_TYPE=$FILE_TYPE"
+            ;;
+        -w)
+            FILE_TYPE=win
+            DEBUG "main" "FILE_TYPE=$FILE_TYPE"
+            ;;
+        -l)
+            FILE_TYPE=linux
+            DEBUG "main" "FILE_TYPE=$FILE_TYPE"
+            ;;
+        -h|--help)
+            EXISTS=0
+            break
+            ;;
+        -*)
+            echo "$0: Error: Invalid option: $1" 1>&2
+            exit 202
+            ;;
+        *)
+            # Check GUI session only once before opening the first target
+            if [ $EXISTS -eq 0 ] && ! checkSession; then
+                exit 209
+            fi
+            openTarget "$1"
+            EXISTS=1
+            ;;
+    esac
+    shift
+done
+
+if [ $EXISTS -eq 0 ]; then
+    cat 1>&2 <<EOF
+Usage: $0 [-h] [-d] [-e] [-t] [-u|-w|-l] <file|directory|URL>...
+
+Open files, directories, or URLs in the active Windows GUI session from WSL.
+Directories are opened in Windows File Explorer.
+
+URI Schemes:
+  http(s)://<url>       Open in the default Windows web browser.
+  mailto:<address>      Open in the default Windows mail client.
+  file://<win-path>     Open a native Windows file URI directly without path conversion.
+                        (To open a WSL file, pass its Linux path directly without file://)
+
+Options:
+  -e    Open the file with Notepad (notepad.exe).
+  -t    Open the file with the default application associated with *.txt.
+  -u    Treat targets as URLs/URIs.
+  -w    Treat targets as native Windows paths.
+  -l    Treat targets as WSL/Linux paths.
+  -d    Enable debug output.
+  -h    Show this help message.
+EOF
+    exit 201
+fi
