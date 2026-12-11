@@ -39,7 +39,7 @@ Download the open script into a directory in your `$PATH` (e.g., `~/.local/bin` 
 
 ```bash
 mkdir -p ~/.local/bin
-curl -fsSL https://github.com/mtag/wsl-open/main/open -o ~/.local/bin/open
+curl -fsSL https://raw.githubusercontent.com/mtag/wsl-open/refs/heads/main/open -o ~/.local/bin/open
 chmod +x ~/.local/bin/open
 ```
 

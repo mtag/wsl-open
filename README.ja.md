@@ -40,7 +40,7 @@ WSL（Windows Subsystem for Linux）のコマンドラインから、ファイ�
 
 ```bash
 mkdir -p ~/.local/bin
-curl -fsSL https://github.com/mtag/wsl-open/main/open -o ~/.local/bin/open
+curl -fsSL https://raw.githubusercontent.com/mtag/wsl-open/refs/heads/main/open -o ~/.local/bin/open
 chmod +x ~/.local/bin/open
 ```
 
